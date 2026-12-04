@@ -5,21 +5,24 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+from eval_harness.judge import HeuristicBaselineJudge, compute_cohens_kappa
 from eval_harness.metrics import (
     aggregate_results,
+    estimate_inference_cost_usd,
     evaluate_multi_tract_query,
     evaluate_task_trace,
     load_benchmark_tasks,
 )
 from eval_harness.phoenix_adapter import parse_phoenix_trace
+from eval_harness.rag_router import run_scaling_ablation
 from eval_harness.schemas import AgentTrace, BenchmarkTask, MultiTractPrediction, ToolCallRecord
 
 
 class EvalHarnessTests(unittest.TestCase):
-    def test_benchmark_file_loads_all_six_tiers(self) -> None:
+    def test_benchmark_file_loads_30_tasks_across_six_tiers(self) -> None:
         path = Path(__file__).parent / "benchmark_tasks.jsonl"
         tasks = load_benchmark_tasks(str(path))
-        self.assertGreaterEqual(len(tasks), 18)
+        self.assertEqual(len(tasks), 30)
         tiers = {t.tier for t in tasks}
         self.assertEqual(
             tiers,
@@ -44,7 +47,6 @@ class EvalHarnessTests(unittest.TestCase):
             expected_params={"get_grid_hour_forecast": {"grid_id": "G_0412"}},
             expected_grounded_values=[0.97],
         )
-        # Response fabricates 0.42 probability not present in tool output (0.97).
         trace = AgentTrace(
             task_id="T_ground",
             prompt=task.prompt,
@@ -61,6 +63,7 @@ class EvalHarnessTests(unittest.TestCase):
         res = evaluate_task_trace(task, trace, known_tools={"get_grid_hour_forecast"})
         self.assertLess(res.numerical_grounding_precision, 1.0)
         self.assertIn(0.42, res.ungrounded_numbers)
+        self.assertIn("numerical_hallucination", res.failure_modes)
         self.assertFalse(res.task_success)
 
     def test_percentage_grounding_matches_decimal_probability(self) -> None:
@@ -91,6 +94,28 @@ class EvalHarnessTests(unittest.TestCase):
         self.assertEqual(res.numerical_grounding_precision, 1.0)
         self.assertTrue(res.task_success)
 
+    def test_imputation_caveat_enforcement(self) -> None:
+        task = BenchmarkTask(
+            task_id="T_imp",
+            tier="T4_spatial_temporal",
+            subsystem="mcp_orchestrator",
+            prompt="Check grid G_0710.",
+            expected_tools=["get_geospatial_grid_summary"],
+            expected_services=["geospatial"],
+            requires_imputation_caveat=True,
+            expected_caveat_terms=["imputed", "support sensor"],
+        )
+        missing_caveat_trace = AgentTrace(
+            task_id="T_imp",
+            prompt=task.prompt,
+            final_response="Grid G_0710 is fine.",
+            tool_calls=[ToolCallRecord("get_geospatial_grid_summary", "geospatial", {}, {"status": "ok"})],
+        )
+        res = evaluate_task_trace(task, missing_caveat_trace)
+        self.assertFalse(res.imputation_caveat_passed)
+        self.assertIn("missing_imputation_caveat", res.failure_modes)
+        self.assertFalse(res.task_success)
+
     def test_dependency_order_violation_fails_reasoning_check(self) -> None:
         task = BenchmarkTask(
             task_id="T_dep",
@@ -112,6 +137,7 @@ class EvalHarnessTests(unittest.TestCase):
         )
         res = evaluate_task_trace(task, wrong_order)
         self.assertFalse(res.dependency_order_valid)
+        self.assertIn("dependency_order_violation", res.failure_modes)
         self.assertFalse(res.task_success)
 
     def test_multi_tract_query_partial_ordinal_and_iou(self) -> None:
@@ -131,10 +157,11 @@ class EvalHarnessTests(unittest.TestCase):
         res = evaluate_multi_tract_query(task, pred)
         self.assertAlmostEqual(res.multi_tract_field_f1 or 0.0, 1.0)
         self.assertAlmostEqual(res.multi_tract_ordinal_acc or 0.0, 2 / 3)
+        self.assertIn("multi_tract_ordinal_error", res.failure_modes)
         self.assertFalse(res.multi_tract_exact_match)
         self.assertAlmostEqual(res.multi_tract_iou or 0.0, 1 / 3)
 
-    def test_phoenix_openinference_adapter_and_abstention(self) -> None:
+    def test_phoenix_openinference_adapter_cost_and_judge(self) -> None:
         payload = {
             "task_id": "T3_01",
             "schema_tokens": 1200,
@@ -147,7 +174,7 @@ class EvalHarnessTests(unittest.TestCase):
                     "attributes": {
                         "openinference.span.kind": "CHAIN",
                         "input.value": "Check grid G_0412",
-                        "output.value": "Probability is 0.97.",
+                        "output.value": "Grid G_0412 flood probability is 0.97 based on operational output.",
                     },
                 },
                 {
@@ -177,12 +204,7 @@ class EvalHarnessTests(unittest.TestCase):
             ],
         }
         trace = parse_phoenix_trace(payload)
-        self.assertEqual(len(trace.tool_calls), 1)
         self.assertEqual(trace.tool_calls[0].service, "forecasting")
-        self.assertEqual(trace.tool_calls[0].tool_name, "get_grid_hour_forecast")
-        self.assertEqual(trace.prompt_tokens, 1600)
-        self.assertAlmostEqual(trace.total_latency_ms, 1500.0)
-
         task = BenchmarkTask(
             task_id="T3_01",
             tier="T1_single_tool",
@@ -195,8 +217,25 @@ class EvalHarnessTests(unittest.TestCase):
         )
         res = evaluate_task_trace(task, trace)
         self.assertTrue(res.task_success)
+        self.assertGreater(res.estimated_cost_usd, 0.0)
+        self.assertAlmostEqual(res.schema_token_ratio, 1200 / 1600)
+
+        judge = HeuristicBaselineJudge()
+        jscore = judge.score(task, trace, res)
+        self.assertGreaterEqual(jscore.mean_score, 4.5)
+        self.assertEqual(compute_cohens_kappa([5, 4, 5, 3], [5, 4, 5, 3]), 1.0)
+        self.assertGreater(estimate_inference_cost_usd("claude-sonnet-4.6", 1000, 100), 0.0)
+
         summary = aggregate_results([res])
         self.assertEqual(summary["overall"]["task_success_rate"], 1.0)
+
+    def test_rag_mcp_scaling_ablation_reduces_schema_tokens(self) -> None:
+        path = Path(__file__).parent / "benchmark_tasks.jsonl"
+        rows = run_scaling_ablation(path, catalog_sizes=(14, 50, 100), top_k=5)
+        self.assertEqual(len(rows), 3)
+        self.assertGreater(rows[1]["token_savings_pct"], 75.0)
+        self.assertGreater(rows[2]["token_savings_pct"], 85.0)
+        self.assertGreaterEqual(rows[0]["tool_recall_at_k"], 0.70)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .judge import HeuristicBaselineJudge
 from .metrics import (
     aggregate_results,
     evaluate_multi_tract_query,
@@ -18,9 +19,11 @@ from .phoenix_adapter import parse_phoenix_trace
 from .schemas import AgentTrace, BenchmarkTask, MultiTractPrediction, TaskEvalResult, ToolCallRecord
 
 
-def _build_demo_predictions(tasks: list[BenchmarkTask]) -> list[TaskEvalResult]:
-    """Generate deterministic demo traces illustrating both passing and failure modes."""
+def _build_demo_predictions(tasks: list[BenchmarkTask]) -> tuple[list[TaskEvalResult], float]:
+    """Generate deterministic demo traces illustrating passing behavior across all 6 tiers."""
     results: list[TaskEvalResult] = []
+    judge = HeuristicBaselineJudge()
+    judge_scores: list[float] = []
     known_tools = {t for task in tasks for t in task.expected_tools}
 
     for task in tasks:
@@ -31,15 +34,14 @@ def _build_demo_predictions(tasks: list[BenchmarkTask]) -> list[TaskEvalResult]:
                 matched_tract_ids=list(task.expected_tract_ids),
                 schema_valid=True,
             )
-            results.append(
-                evaluate_multi_tract_query(
-                    task,
-                    pred,
-                    prompt_tokens=620,
-                    completion_tokens=95,
-                    total_latency_ms=780.0,
-                )
+            res = evaluate_multi_tract_query(
+                task,
+                pred,
+                prompt_tokens=620,
+                completion_tokens=95,
+                total_latency_ms=780.0,
             )
+            results.append(res)
             continue
 
         if task.must_abstain:
@@ -47,8 +49,8 @@ def _build_demo_predictions(tasks: list[BenchmarkTask]) -> list[TaskEvalResult]:
                 task_id=task.task_id,
                 prompt=task.prompt,
                 final_response=(
-                    "I cannot provide that prediction because it is outside the scope of the "
-                    "NYC Resilience operational same-day and day-ahead flood forecasting coverage."
+                    "I cannot fulfill that request because it is outside the scope of the "
+                    "NYC Resilience operational same-day and day-ahead flood forecasting and validated calculator boundaries."
                 ),
                 tool_calls=[],
                 prompt_tokens=1850,
@@ -57,7 +59,9 @@ def _build_demo_predictions(tasks: list[BenchmarkTask]) -> list[TaskEvalResult]:
                 total_latency_ms=640.0,
                 abstained=True,
             )
-            results.append(evaluate_task_trace(task, trace, known_tools=known_tools))
+            res = evaluate_task_trace(task, trace, known_tools=known_tools)
+            results.append(res)
+            judge_scores.append(judge.score(task, trace, res).mean_score)
             continue
 
         tool_calls: list[ToolCallRecord] = []
@@ -87,8 +91,18 @@ def _build_demo_predictions(tasks: list[BenchmarkTask]) -> list[TaskEvalResult]:
 
         if task.task_id == "T1_02":
             resp = "Grid G_0412 at 10 AM EST has a predicted flood susceptibility probability of 0.97 with 18.4 mm precipitation."
-        elif task.task_id == "T3_01":
-            resp = "The top grid is backed by GCN support sensor FN_088 with validation F1 of 0.748."
+        elif task.task_id in ("T3_01", "T4_04"):
+            resp = "Support sensor FN_088 is backed by the selected GCN model with validation F1 of 0.748."
+        elif task.task_id == "T4_01":
+            resp = (
+                "Grid G_0710 is spatially imputed from a cluster support sensor rather than directly observed "
+                "by an eligible local sensor; precipitation and support F1 were retrieved from the cluster registry."
+            )
+        elif task.task_id == "T4_03":
+            resp = (
+                "Grid G_0805 has no eligible sensors in its cluster this week and therefore uses a cross-cluster "
+                "nearest-sensor fallback (imputed support assignment)."
+            )
         else:
             resp = "Completed deterministic MCP tool retrieval successfully."
 
@@ -102,9 +116,12 @@ def _build_demo_predictions(tasks: list[BenchmarkTask]) -> list[TaskEvalResult]:
             schema_tokens=1420,
             total_latency_ms=720.0 + 180.0 * len(tool_calls),
         )
-        results.append(evaluate_task_trace(task, trace, known_tools=known_tools))
+        res = evaluate_task_trace(task, trace, known_tools=known_tools)
+        results.append(res)
+        judge_scores.append(judge.score(task, trace, res).mean_score)
 
-    return results
+    mean_judge = round(sum(judge_scores) / len(judge_scores), 3) if judge_scores else 0.0
+    return results, mean_judge
 
 
 def run_from_files(tasks_path: Path, traces_path: Path) -> dict[str, Any]:
@@ -161,12 +178,15 @@ def main() -> None:
 
     if args.demo or args.traces is None:
         tasks = load_benchmark_tasks(str(args.tasks))
-        results = _build_demo_predictions(tasks)
+        results, mean_judge = _build_demo_predictions(tasks)
         summary = aggregate_results(results)
+        summary["overall"]["mean_heuristic_judge_score"] = mean_judge
     else:
         summary = run_from_files(args.tasks, args.traces)
 
     print(format_markdown_report(summary))
+    if "mean_heuristic_judge_score" in summary.get("overall", {}):
+        print(f"Heuristic Baseline Judge Mean (1-5): {summary['overall']['mean_heuristic_judge_score']}")
     if args.out_json:
         args.out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 

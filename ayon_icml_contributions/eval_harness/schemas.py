@@ -66,6 +66,8 @@ class BenchmarkTask:
     expected_grounded_values: list[float] = field(default_factory=list)
     expected_tract_criteria: dict[str, int] = field(default_factory=dict)
     expected_tract_ids: list[str] = field(default_factory=list)
+    requires_imputation_caveat: bool = False
+    expected_caveat_terms: list[str] = field(default_factory=list)
     notes: str = ""
 
 
@@ -88,11 +90,15 @@ class TaskEvalResult:
     numerical_grounding_precision: float
     ungrounded_numbers: list[float]
     abstention_correct: bool
+    imputation_caveat_passed: bool
     task_success: bool
     prompt_tokens: int
     completion_tokens: int
     schema_tokens: int
     total_latency_ms: float
+    estimated_cost_usd: float = 0.0
+    schema_token_ratio: float = 0.0
+    failure_modes: list[str] = field(default_factory=list)
     multi_tract_field_f1: float | None = None
     multi_tract_ordinal_acc: float | None = None
     multi_tract_exact_match: bool | None = None

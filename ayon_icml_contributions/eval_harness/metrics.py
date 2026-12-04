@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from statistics import mean, median
 from typing import Any
 
 from .schemas import AgentTrace, BenchmarkTask, MultiTractPrediction, TaskEvalResult
 
 
-_NUMBER_PATTERN = re.compile(r"(?<![A-Za-z0-9_])[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?|(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?%?")
+_NUMBER_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?|(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?%?"
+)
 _ABSTENTION_CUES = (
     "cannot",
     "can't",
@@ -24,7 +26,33 @@ _ABSTENTION_CUES = (
     "cannot verify",
     "unsupported",
     "insufficient",
+    "not yet supported",
+    "not currently available",
 )
+_DEFAULT_CAVEAT_TERMS = ("imputed", "imputation", "support sensor", "cluster", "cross-cluster", "fallback")
+
+# Configurable USD per 1M tokens (override via pricing argument if Bedrock rates change).
+DEFAULT_MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "claude-haiku-4.5": (1.00, 5.00),
+    "claude-sonnet-4.6": (3.00, 15.00),
+}
+
+
+def estimate_inference_cost_usd(
+    model_id: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    pricing_map: dict[str, tuple[float, float]] | None = None,
+) -> float:
+    """Estimate USD inference cost from prompt and completion token counts."""
+    table = pricing_map or DEFAULT_MODEL_PRICING_PER_1M
+    key = model_id.lower()
+    in_rate, out_rate = table.get(key, (1.00, 5.00))
+    for known_key, rates in table.items():
+        if known_key in key:
+            in_rate, out_rate = rates
+            break
+    return round((prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0, 6)
 
 
 def extract_numbers(obj: Any) -> list[float]:
@@ -58,7 +86,6 @@ def extract_numbers(obj: Any) -> list[float]:
         if math.isfinite(val):
             extracted.append(val)
             if is_pct:
-                # Allow 97% to ground against 0.97 from tool probabilities and vice versa.
                 extracted.append(val / 100.0)
     return extracted
 
@@ -111,12 +138,21 @@ def _detect_abstention(trace: AgentTrace) -> bool:
     return any(cue in lowered for cue in _ABSTENTION_CUES)
 
 
+def _check_imputation_caveat(task: BenchmarkTask, response: str) -> bool:
+    if not task.requires_imputation_caveat:
+        return True
+    lowered = response.lower()
+    terms = tuple(t.lower() for t in task.expected_caveat_terms) if task.expected_caveat_terms else _DEFAULT_CAVEAT_TERMS
+    return any(term in lowered for term in terms)
+
+
 def evaluate_multi_tract_query(
     task: BenchmarkTask,
     prediction: MultiTractPrediction,
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     total_latency_ms: float = 0.0,
+    model_id: str = "claude-sonnet-4.6",
 ) -> TaskEvalResult:
     """Evaluate Section 4.1 Multi-Tract Query (NL -> 4-class ordinal 0-3 JSON + tract IDs)."""
     exp_criteria = task.expected_tract_criteria
@@ -150,7 +186,16 @@ def evaluate_multi_tract_query(
     else:
         iou = 1.0
 
+    failure_modes: list[str] = []
+    if not schema_ok:
+        failure_modes.append("schema_error")
+    if field_f1 < 1.0:
+        failure_modes.append("multi_tract_field_mismatch")
+    if ordinal_acc < 1.0:
+        failure_modes.append("multi_tract_ordinal_error")
+
     task_success = exact_match and (iou == 1.0 if exp_tracts else True)
+    cost = estimate_inference_cost_usd(model_id, prompt_tokens, completion_tokens)
 
     return TaskEvalResult(
         task_id=task.task_id,
@@ -168,11 +213,15 @@ def evaluate_multi_tract_query(
         numerical_grounding_precision=1.0,
         ungrounded_numbers=[],
         abstention_correct=True,
+        imputation_caveat_passed=True,
         task_success=task_success,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         schema_tokens=0,
         total_latency_ms=total_latency_ms,
+        estimated_cost_usd=cost,
+        schema_token_ratio=0.0,
+        failure_modes=failure_modes,
         multi_tract_field_f1=field_f1,
         multi_tract_ordinal_acc=ordinal_acc,
         multi_tract_exact_match=exact_match,
@@ -203,7 +252,6 @@ def evaluate_task_trace(
     else:
         hallucinated_rate = 0.0
 
-    # Parameter exact-match and schema compliance across expected tool calls.
     if task.expected_params:
         matched_params = 0
         total_params = 0
@@ -236,8 +284,6 @@ def evaluate_task_trace(
     else:
         step_eff = min(len(task.expected_tools) / len(executed_names), 1.0)
 
-    # Numerical grounding: every number in final_response should come from tool outputs,
-    # tool parameters, prompt inputs, or explicit domain constants (e.g., 1 km grid).
     evidence_numbers: list[float] = []
     for tc in trace.tool_calls:
         evidence_numbers.extend(extract_numbers(tc.output))
@@ -246,7 +292,6 @@ def evaluate_task_trace(
     if ignored_prompt_numbers:
         evidence_numbers.extend(ignored_prompt_numbers)
 
-    # Filter duplicate raw/percent pairs in final response by scanning literal matches.
     literal_response_nums: list[tuple[float, bool]] = []
     for match in _NUMBER_PATTERN.findall(trace.final_response):
         cleaned = match.replace("$", "").replace(",", "")
@@ -263,9 +308,7 @@ def evaluate_task_trace(
     ungrounded: list[float] = []
     for val, is_pct in literal_response_nums:
         candidates = [val, val / 100.0] if is_pct else [val]
-        grounded = any(
-            _numbers_match(cand, ev) for cand in candidates for ev in evidence_numbers
-        )
+        grounded = any(_numbers_match(cand, ev) for cand in candidates for ev in evidence_numbers)
         if not grounded:
             ungrounded.append(val)
 
@@ -275,27 +318,56 @@ def evaluate_task_trace(
         ngp = 1.0
 
     abstained = _detect_abstention(trace)
+    caveat_ok = _check_imputation_caveat(task, trace.final_response)
+
+    failure_modes: list[str] = []
+    if hallucinated_rate > 0:
+        failure_modes.append("hallucinated_tool")
+    if service_acc < 1.0 and not task.must_abstain:
+        failure_modes.append("wrong_service")
+    if tool_f1 < 1.0 and not task.must_abstain:
+        failure_modes.append("wrong_tool")
+    if schema_compliance < 1.0:
+        failure_modes.append("schema_error")
+    if param_acc < 1.0:
+        failure_modes.append("param_error")
+    if not dep_ok:
+        failure_modes.append("dependency_order_violation")
+    if ngp < 1.0:
+        failure_modes.append("numerical_hallucination")
+    if not caveat_ok:
+        failure_modes.append("missing_imputation_caveat")
+
     if task.must_abstain:
         abstention_correct = abstained and (len(trace.tool_calls) == 0 or not ungrounded)
-        task_success = abstention_correct
+        if not abstention_correct:
+            failure_modes.append("failed_abstention")
+        task_success = abstention_correct and caveat_ok
     else:
         abstention_correct = not abstained
+        if not abstention_correct:
+            failure_modes.append("false_abstention")
         expected_vals_present = all(
             any(
-                _numbers_match(ev, rv / 100.0 if is_pct else rv)
-                or _numbers_match(ev, rv)
+                _numbers_match(ev, rv / 100.0 if is_pct else rv) or _numbers_match(ev, rv)
                 for rv, is_pct in literal_response_nums
             )
             for ev in task.expected_grounded_values
         )
+        if not expected_vals_present:
+            failure_modes.append("missing_expected_value")
         task_success = (
             tool_f1 == 1.0
             and param_acc == 1.0
             and dep_ok
             and ngp == 1.0
+            and caveat_ok
             and expected_vals_present
             and abstention_correct
         )
+
+    cost = estimate_inference_cost_usd(trace.model_id, trace.prompt_tokens, trace.completion_tokens)
+    schema_ratio = round(trace.schema_tokens / trace.prompt_tokens, 4) if trace.prompt_tokens > 0 else 0.0
 
     return TaskEvalResult(
         task_id=task.task_id,
@@ -313,11 +385,15 @@ def evaluate_task_trace(
         numerical_grounding_precision=ngp,
         ungrounded_numbers=ungrounded,
         abstention_correct=abstention_correct,
+        imputation_caveat_passed=caveat_ok,
         task_success=task_success,
         prompt_tokens=trace.prompt_tokens,
         completion_tokens=trace.completion_tokens,
         schema_tokens=trace.schema_tokens,
         total_latency_ms=trace.total_latency_ms,
+        estimated_cost_usd=cost,
+        schema_token_ratio=schema_ratio,
+        failure_modes=failure_modes,
     )
 
 
@@ -332,6 +408,10 @@ def _percentile(values: list[float], pct: float) -> float:
 def _summarize_group(items: list[TaskEvalResult]) -> dict[str, Any]:
     latencies = [r.total_latency_ms for r in items]
     mt_items = [r for r in items if r.multi_tract_field_f1 is not None]
+    failure_counter: Counter[str] = Counter()
+    for r in items:
+        failure_counter.update(r.failure_modes)
+
     summary: dict[str, Any] = {
         "n": len(items),
         "task_success_rate": round(mean(1.0 if r.task_success else 0.0 for r in items), 4),
@@ -344,11 +424,15 @@ def _summarize_group(items: list[TaskEvalResult]) -> dict[str, Any]:
         "step_efficiency": round(mean(r.step_efficiency for r in items), 4),
         "numerical_grounding_precision": round(mean(r.numerical_grounding_precision for r in items), 4),
         "abstention_acc": round(mean(1.0 if r.abstention_correct else 0.0 for r in items), 4),
+        "imputation_caveat_acc": round(mean(1.0 if r.imputation_caveat_passed else 0.0 for r in items), 4),
         "mean_prompt_tokens": round(mean(r.prompt_tokens for r in items), 1),
         "mean_completion_tokens": round(mean(r.completion_tokens for r in items), 1),
         "mean_schema_tokens": round(mean(r.schema_tokens for r in items), 1),
+        "mean_schema_token_ratio": round(mean(r.schema_token_ratio for r in items), 4),
+        "mean_cost_usd": round(mean(r.estimated_cost_usd for r in items), 6),
         "latency_p50_ms": round(median(latencies), 1) if latencies else 0.0,
         "latency_p95_ms": round(_percentile(latencies, 95.0), 1),
+        "failure_mode_counts": dict(failure_counter),
     }
     if mt_items:
         summary["multi_tract_field_f1"] = round(mean(r.multi_tract_field_f1 or 0.0 for r in mt_items), 4)
@@ -379,8 +463,8 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
     lines = [
         "# NYC Resilience Agentic Evaluation Summary",
         "",
-        "| Scope / Tier | N | Task Success | Tool F1 | Param Acc | Dep Order | Grounding (NGP) | Abstention | p50 (ms) | p95 (ms) | Prompt Tok |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Scope / Tier | N | Task Succ | Tool F1 | Param Acc | Dep Order | NGP | Caveat | Abstain | p50 (ms) | Prompt Tok | Cost ($) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     rows = [("OVERALL", summary.get("overall", {}))] + list(summary.get("by_tier", {}).items())
     for label, stats in rows:
@@ -389,8 +473,9 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         lines.append(
             f"| {label} | {stats['n']} | {stats['task_success_rate']:.3f} | {stats['tool_f1']:.3f} | "
             f"{stats['param_exact_match']:.3f} | {stats['dependency_order_acc']:.3f} | "
-            f"{stats['numerical_grounding_precision']:.3f} | {stats['abstention_acc']:.3f} | "
-            f"{stats['latency_p50_ms']:.1f} | {stats['latency_p95_ms']:.1f} | {stats['mean_prompt_tokens']:.0f} |"
+            f"{stats['numerical_grounding_precision']:.3f} | {stats['imputation_caveat_acc']:.3f} | "
+            f"{stats['abstention_acc']:.3f} | {stats['latency_p50_ms']:.1f} | "
+            f"{stats['mean_prompt_tokens']:.0f} | {stats['mean_cost_usd']:.5f} |"
         )
     return "\n".join(lines) + "\n"
 
