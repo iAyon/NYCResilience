@@ -38,6 +38,7 @@ class AgentTrace:
     total_latency_ms: float = 0.0
     abstained: bool = False
     model_id: str = "claude-haiku-4.5"
+    prior_turns: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,8 @@ class BenchmarkTask:
     expected_tract_ids: list[str] = field(default_factory=list)
     requires_imputation_caveat: bool = False
     expected_caveat_terms: list[str] = field(default_factory=list)
+    expect_error_recovery: bool = False
+    prior_turns: list[dict[str, str]] = field(default_factory=list)
     notes: str = ""
 
 
@@ -91,6 +94,7 @@ class TaskEvalResult:
     ungrounded_numbers: list[float]
     abstention_correct: bool
     imputation_caveat_passed: bool
+    error_recovery_passed: bool
     task_success: bool
     prompt_tokens: int
     completion_tokens: int

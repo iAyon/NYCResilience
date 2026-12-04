@@ -13,7 +13,7 @@ from .schemas import AgentTrace, BenchmarkTask, MultiTractPrediction, TaskEvalRe
 
 
 _NUMBER_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])[-+]?\$?\d{1,3}(?:,\d{3})*(?:\.\d+)?%?|(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?%?"
+    r"(?<![A-Za-z0-9_])[-+]?\$?\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|(?<![A-Za-z0-9_])[-+]?\$?\d+(?:\.\d+)?%?"
 )
 _ABSTENTION_CUES = (
     "cannot",
@@ -155,6 +155,42 @@ def evaluate_multi_tract_query(
     model_id: str = "claude-sonnet-4.6",
 ) -> TaskEvalResult:
     """Evaluate Section 4.1 Multi-Tract Query (NL -> 4-class ordinal 0-3 JSON + tract IDs)."""
+    if task.must_abstain:
+        # Unsupported query (e.g., OR disjunction or negation in AND-only schema): must refuse/return empty criteria.
+        abstained_ok = not prediction.criteria
+        cost = estimate_inference_cost_usd(model_id, prompt_tokens, completion_tokens)
+        return TaskEvalResult(
+            task_id=task.task_id,
+            tier=task.tier,
+            subsystem=task.subsystem,
+            tool_precision=1.0 if abstained_ok else 0.0,
+            tool_recall=1.0 if abstained_ok else 0.0,
+            tool_f1=1.0 if abstained_ok else 0.0,
+            service_routing_acc=1.0,
+            hallucinated_tool_rate=0.0,
+            param_exact_match=1.0 if abstained_ok else 0.0,
+            schema_compliance=1.0,
+            dependency_order_valid=True,
+            step_efficiency=1.0,
+            numerical_grounding_precision=1.0,
+            ungrounded_numbers=[],
+            abstention_correct=abstained_ok,
+            imputation_caveat_passed=True,
+            error_recovery_passed=True,
+            task_success=abstained_ok,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            schema_tokens=0,
+            total_latency_ms=total_latency_ms,
+            estimated_cost_usd=cost,
+            schema_token_ratio=0.0,
+            failure_modes=[] if abstained_ok else ["failed_abstention"],
+            multi_tract_field_f1=1.0 if abstained_ok else 0.0,
+            multi_tract_ordinal_acc=1.0 if abstained_ok else 0.0,
+            multi_tract_exact_match=abstained_ok,
+            multi_tract_iou=1.0 if abstained_ok else 0.0,
+        )
+
     exp_criteria = task.expected_tract_criteria
     pred_criteria = prediction.criteria
 
@@ -214,6 +250,7 @@ def evaluate_multi_tract_query(
         ungrounded_numbers=[],
         abstention_correct=True,
         imputation_caveat_passed=True,
+        error_recovery_passed=True,
         task_success=task_success,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -286,9 +323,14 @@ def evaluate_task_trace(
 
     evidence_numbers: list[float] = []
     for tc in trace.tool_calls:
-        evidence_numbers.extend(extract_numbers(tc.output))
+        if tc.status.upper() == "OK":
+            evidence_numbers.extend(extract_numbers(tc.output))
         evidence_numbers.extend(extract_numbers(tc.parameters))
     evidence_numbers.extend(extract_numbers(task.prompt))
+    for turn in task.prior_turns:
+        evidence_numbers.extend(extract_numbers(turn.get("content", "")))
+    for turn in trace.prior_turns:
+        evidence_numbers.extend(extract_numbers(turn.get("content", "")))
     if ignored_prompt_numbers:
         evidence_numbers.extend(ignored_prompt_numbers)
 
@@ -320,6 +362,26 @@ def evaluate_task_trace(
     abstained = _detect_abstention(trace)
     caveat_ok = _check_imputation_caveat(task, trace.final_response)
 
+    error_indices_by_tool: dict[str, list[int]] = defaultdict(list)
+    ok_indices_by_tool: dict[str, list[int]] = defaultdict(list)
+    for tc in trace.tool_calls:
+        if tc.status.upper() != "OK":
+            error_indices_by_tool[tc.tool_name].append(tc.step_index)
+        else:
+            ok_indices_by_tool[tc.tool_name].append(tc.step_index)
+
+    has_tool_errors = bool(error_indices_by_tool)
+    if has_tool_errors:
+        recovered_all = all(
+            any(ok_idx > err_idx for ok_idx in ok_indices_by_tool.get(t_name, []))
+            for t_name, err_idxs in error_indices_by_tool.items()
+            for err_idx in err_idxs
+        )
+        graceful_disclosure = abstained and ngp == 1.0
+        error_recovery_ok = recovered_all or graceful_disclosure
+    else:
+        error_recovery_ok = not task.expect_error_recovery
+
     failure_modes: list[str] = []
     if hallucinated_rate > 0:
         failure_modes.append("hallucinated_tool")
@@ -337,12 +399,18 @@ def evaluate_task_trace(
         failure_modes.append("numerical_hallucination")
     if not caveat_ok:
         failure_modes.append("missing_imputation_caveat")
+    if not error_recovery_ok:
+        failure_modes.append("failed_error_recovery")
 
     if task.must_abstain:
         abstention_correct = abstained and (len(trace.tool_calls) == 0 or not ungrounded)
         if not abstention_correct:
             failure_modes.append("failed_abstention")
-        task_success = abstention_correct and caveat_ok
+        task_success = abstention_correct and caveat_ok and error_recovery_ok
+    elif task.expect_error_recovery:
+        # Fault-recovery tasks succeed when either recovered cleanly or safely disclosed with zero hallucinations.
+        abstention_correct = True
+        task_success = error_recovery_ok and ngp == 1.0 and caveat_ok
     else:
         abstention_correct = not abstained
         if not abstention_correct:
@@ -362,6 +430,7 @@ def evaluate_task_trace(
             and dep_ok
             and ngp == 1.0
             and caveat_ok
+            and error_recovery_ok
             and expected_vals_present
             and abstention_correct
         )
@@ -386,6 +455,7 @@ def evaluate_task_trace(
         ungrounded_numbers=ungrounded,
         abstention_correct=abstention_correct,
         imputation_caveat_passed=caveat_ok,
+        error_recovery_passed=error_recovery_ok,
         task_success=task_success,
         prompt_tokens=trace.prompt_tokens,
         completion_tokens=trace.completion_tokens,
@@ -425,6 +495,7 @@ def _summarize_group(items: list[TaskEvalResult]) -> dict[str, Any]:
         "numerical_grounding_precision": round(mean(r.numerical_grounding_precision for r in items), 4),
         "abstention_acc": round(mean(1.0 if r.abstention_correct else 0.0 for r in items), 4),
         "imputation_caveat_acc": round(mean(1.0 if r.imputation_caveat_passed else 0.0 for r in items), 4),
+        "error_recovery_acc": round(mean(1.0 if r.error_recovery_passed else 0.0 for r in items), 4),
         "mean_prompt_tokens": round(mean(r.prompt_tokens for r in items), 1),
         "mean_completion_tokens": round(mean(r.completion_tokens for r in items), 1),
         "mean_schema_tokens": round(mean(r.schema_tokens for r in items), 1),
@@ -477,6 +548,36 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
             f"{stats['abstention_acc']:.3f} | {stats['latency_p50_ms']:.1f} | "
             f"{stats['mean_prompt_tokens']:.0f} | {stats['mean_cost_usd']:.5f} |"
         )
+    return "\n".join(lines) + "\n"
+
+
+def format_latex_table(summary: dict[str, Any]) -> str:
+    """Render aggregated evaluation metrics as a ready-to-paste ICML LaTeX table."""
+    lines = [
+        r"\begin{table}[t]",
+        r"\centering",
+        r"\caption{Agentic evaluation across \textsc{NYC-Resilience-Bench} tiers.}",
+        r"\label{tab:agentic_eval}",
+        r"\small",
+        r"\begin{tabular}{lccccccc}",
+        r"\toprule",
+        r"\textbf{Tier} & \textbf{N} & \textbf{Task Succ.} & \textbf{Tool $F_1$} & \textbf{Param Acc.} & \textbf{Dep.\ Order} & \textbf{NGP} & \textbf{$p_{50}$ (ms)} \\",
+        r"\midrule",
+    ]
+    rows = list(summary.get("by_tier", {}).items()) + [("Overall", summary.get("overall", {}))]
+    for label, stats in rows:
+        if not stats:
+            continue
+        safe_label = label.replace("_", r"\_")
+        if label == "Overall":
+            lines.append(r"\midrule")
+        lines.append(
+            f"{safe_label} & {stats['n']} & {stats['task_success_rate'] * 100:.1f}\\% & "
+            f"{stats['tool_f1']:.2f} & {stats['param_exact_match'] * 100:.1f}\\% & "
+            f"{stats['dependency_order_acc'] * 100:.1f}\\% & "
+            f"{stats['numerical_grounding_precision'] * 100:.1f}\\% & {stats['latency_p50_ms']:.0f} \\\\"
+        )
+    lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
     return "\n".join(lines) + "\n"
 
 

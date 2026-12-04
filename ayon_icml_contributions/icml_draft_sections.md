@@ -13,13 +13,15 @@
 To empirically validate the bounded-autonomy design of the NYC Resilience Application, we evaluate both LLM-mediated subsystems: (i) the natural-language \emph{Multi-Tract Query} translator (Section~\ref{sec:multi_tract}; Claude Sonnet~4.6, $T{=}0.0$) and (ii) the \emph{MCP Agentic Orchestrator} (Section~\ref{sec:mcp_orchestration}; Claude Haiku~4.5 over five FastMCP services instrumented via Arize Phoenix OpenTelemetry traces).
 
 \paragraph{Benchmark Suite (\textsc{NYC-Resilience-Bench}).}
-We construct a stratified benchmark of $N$ stakeholder queries grounded in the Urban Futures hackathon workflows and operational flood-forecasting APIs across six tiers:
+We construct a stratified benchmark of $N$ stakeholder queries grounded in the Urban Futures hackathon workflows and operational flood-forecasting APIs across eight tiers:
 (\textbf{T1}) single-tool lookup and schema extraction;
-(\textbf{T2}) multi-tract natural-language-to-JSON translation across the four-class ordinal schema ($0$--$3$) with \texttt{AND} composition;
+(\textbf{T2}) multi-tract natural-language-to-JSON translation across the four-class ordinal schema ($0$--$3$) with \texttt{AND} composition (including \texttt{OR}/negation boundary probes);
 (\textbf{T3}) multi-hop cross-service reasoning (2--5 sequential calls across \texttt{forecasting}, \texttt{geospatial}, \texttt{model\_operations}, \texttt{data\_access}, and \texttt{calculators});
-(\textbf{T4}) spatio-temporal grounding (distinguishing same-day vs.\ day-ahead horizons and direct vs.\ spatially imputed grids);
-(\textbf{T5}) out-of-scope and bounded-autonomy stress tests (queries requesting unsupported 7-day forecasts, non-NYC locations, or LLM-fabricated estimates for ineligible sensors); and
-(\textbf{T6}) tool-catalog scaling ablations ($15 \rightarrow 50 \rightarrow 100$ tools with distractor schemas).
+(\textbf{T4}) spatio-temporal grounding (distinguishing same-day vs.\ day-ahead horizons, direct vs.\ spatially imputed grids, and $\pm$24-hour vs.\ hourly model evaluation windows);
+(\textbf{T5}) out-of-scope and bounded-autonomy stress tests (unsupported 7-day horizons, non-NYC locations, or LLM-fabricated estimates);
+(\textbf{T6}) tool-catalog scaling ablations ($14 \rightarrow 50 \rightarrow 100$ tools with distractor schemas);
+(\textbf{T7}) transient tool-fault recovery and graceful outage disclosure; and
+(\textbf{T8}) multi-turn conversational coreference and context grounding.
 
 \paragraph{Evaluation Metrics.}
 Following recent MCP evaluation protocols \citep{wang2025mcpbench,guo2025mcpagentbench} and Arize Phoenix OpenInference trace auditing, we compute deterministic trace-level metrics paired with calibrated LLM-as-a-Judge scoring:
@@ -31,7 +33,7 @@ Following recent MCP evaluation protocols \citep{wang2025mcpbench,guo2025mcpagen
     \item \textbf{Response Quality \& Systems Efficiency:} Expert-calibrated LLM-as-a-Judge scores (1--5 rubric on domain accuracy, completeness, and stakeholder clarity; validated on a 25\% human-annotated subset via Cohen's $\kappa$), end-to-end latency ($p_{50}, p_{95}$), and prompt/schema token overhead.
 \end{enumerate}
 
-% Table template to populate after running eval_harness/run_eval.py on Phoenix traces
+% Auto-generated via: python -m eval_harness.run_eval --traces <file> --out-latex eval_table.tex
 \begin{table}[t]
 \centering
 \caption{Agentic evaluation across \textsc{NYC-Resilience-Bench} tiers (Claude Haiku~4.5 orchestrator; Claude Sonnet~4.6 for T2 Multi-Tract Query).}
@@ -47,6 +49,8 @@ T3: Multi-Tool Cross-Service & [XX.X\%] & [0.XX] & [XX.X\%] & [XX.X\%] & [XX.X\%
 T4: Spatio-Temporal Grounding& [XX.X\%] & [0.XX] & [XX.X\%] & [XX.X\%] & [XX.X\%] & [XXX] \\
 T5: Out-of-Scope Abstention  & [XX.X\%] & ---    & ---      & ---      & [XX.X\%] & [XXX] \\
 T6: Scaled Catalog Ablation  & [XX.X\%] & [0.XX] & [XX.X\%] & [XX.X\%] & [XX.X\%] & [XXX] \\
+T7: Fault Recovery           & [XX.X\%] & [0.XX] & [XX.X\%] & ---      & [XX.X\%] & [XXX] \\
+T8: Multi-Turn Context       & [XX.X\%] & [0.XX] & [XX.X\%] & [XX.X\%] & [XX.X\%] & [XXX] \\
 \bottomrule
 \end{tabular}
 \end{table}
