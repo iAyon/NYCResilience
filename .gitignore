@@ -1,0 +1,14 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Local evaluation output dumps
+eval_summary.json
+
+# Keep large double-blind ICLR draft PDF out of git by default
+# (Remove this line if pushing to a private team repository and you want it tracked.)
+NYC_Resilience_ICLR_Draft.pdf
